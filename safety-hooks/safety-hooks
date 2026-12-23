@@ -1,0 +1,724 @@
+#!/usr/bin/env bash
+# safety-hooks — PreToolUse safety guards for Devin CLI.
+# Ported from https://github.com/yurukusa/cc-safe-setup
+#
+# Usage: safety-hooks <guard>     JSON event payload on stdin
+# Exit 0 = allow, exit 2 = block (stderr goes to the agent).
+# Fails open: errors never block.
+#
+# Guards:
+#   rm-guard      recursive rm on non-safe targets (safe: node_modules, dist, build, __pycache__, tmp)
+#   git-guard     git push --force (allows --force-with-lease), reset --hard, clean -fd
+#   cred-guard    key/secret/password/token=<20+ chars> in commands
+#   file-guard    writes to .env*, private keys, credentials files
+#   mv-rm-guard   mv + rm compound sequences that destroy moved files (issue #49129)
+#   sysdir-guard  rm/mv/chmod -R/chown -R on system dirs incl. hidden in wrappers (issue #49554)
+#   danger-guard  tiered dangerous-command blocker (ported from karanb192/claude-code-hooks)
+#   secrets-guard protect .env/keys/creds from reads, writes and exfiltration
+#                 (ported from karanb192 protect-secrets)
+#   git-safety    protected-branch guards + destructive gh ops
+#                 (ported from karanb192 git-safety)
+#   cloud-guard   cloud/provider/platform/Kubernetes infrastructure CLIs
+#
+# Config (env vars, set as prefix in the hook command):
+#   HOOK_SAFETY_LEVEL=critical|high|strict   tier threshold (default: high)
+#   HOOK_PROTECTED_BRANCHES="main master"    space-separated (git-safety)
+#   HOOK_SECRETS_ALLOW=<ERE>                 extra allow pattern (secrets-guard)
+#   HOOK_CLOUD_EXTRA=<ERE>                   extra cloud command names (cloud-guard)
+#
+# Blocks log to ~/.config/devin/hooks-logs/YYYY-MM-DD.jsonl
+
+set -uo pipefail
+
+if ! command -v jq >/dev/null 2>&1; then
+  echo "WARNING [devin-safety-hooks]: jq not found - guards cannot inspect tool calls and are NOT protecting you. Install jq." >&2
+  exit 0
+fi
+
+guard="${1:-}"
+INPUT=$(cat)
+
+# exec sends .tool_input.command; write_to_process sends .tool_input.text_input
+get_cmd() { printf %s "$INPUT" | jq -r '.tool_input.command // .tool_input.text_input // empty'; }
+
+# join backslash line-continuations
+join_lines() {
+  awk '{ if (sub(/\\[ \t]*$/, " ")) { b = b $0; next } print b $0; b = "" } END { if (b != "") print b }'
+}
+
+# join continuations, split compound statements on ; & |, strip comments
+split_stmts() {
+  join_lines | tr ';&|' '\n' | sed -E 's/#.*$//'
+}
+
+# grep -oP is GNU-only; BSD grep (macOS) lacks it
+if echo x | grep -qP x 2>/dev/null; then HAS_PCRE=1; else HAS_PCRE=0; fi
+
+# --- shared tiered-guard helpers ---------------------------------------------
+# Callers set MAXLVL (1=critical 2=high 3=strict) before invoking hit/phit.
+
+LOGDIR="${HOME}/.config/devin/hooks-logs"
+
+lvl_max() {
+    case "${HOOK_SAFETY_LEVEL:-high}" in
+        critical) echo 1 ;;
+        strict)   echo 3 ;;
+        *)        echo 2 ;;
+    esac
+}
+
+log_block() { # $1 pattern id  $2 level  $3 blocked target
+    mkdir -p "$LOGDIR" 2>/dev/null || return 0
+    printf '{"ts":"%s","id":"%s","level":%s,"target":%s}\n' \
+        "$(date -Is)" "$1" "$2" "$(printf '%s' "$3" | jq -Rs .)" \
+        >> "$LOGDIR/$(date +%F).jsonl" 2>/dev/null || true
+}
+
+hit() {  # $1 level  $2 id  $3 reason  $4 ERE  $5 text
+    [ "$1" -gt "${MAXLVL:-3}" ] && return 0
+    if printf '%s' "$5" | grep -qE "$4"; then
+        log_block "$2" "$1" "$5"
+        echo "BLOCKED [$2] $3" >&2
+        exit 2
+    fi
+}
+
+phit() { # same as hit but PCRE + case-insensitive
+    [ "$1" -gt "${MAXLVL:-3}" ] && return 0
+    if printf '%s' "$5" | grep -qPi "$4"; then
+        log_block "$2" "$1" "$5"
+        echo "BLOCKED [$2] $3" >&2
+        exit 2
+    fi
+}
+
+# first non-flag operand after a command word ($1 = command word)
+extract_operand() {
+    if [ "$HAS_PCRE" = 1 ]; then
+        grep -oP "\\b$1\\s+(-[a-zA-Z]+\\s+)*\\K\\S+" 2>/dev/null || true
+    else
+        grep -oE "(^|[^a-zA-Z])$1[[:space:]]+(-[a-zA-Z]+[[:space:]]+)*[^[:space:]]+" 2>/dev/null \
+            | sed -E "s/^[^a-zA-Z]?$1[[:space:]]+(-[a-zA-Z]+[[:space:]]+)*//" || true
+    fi
+}
+
+# operands after a command alternation ($1 = "rm|unlink", $2 = operand pattern)
+extract_match() {
+    if [ "$HAS_PCRE" = 1 ]; then
+        grep -oP "($1)\\s+(-[a-zA-Z]+\\s+)*\\K$2" 2>/dev/null || true
+    else
+        grep -oE "($1)[[:space:]]+(-[a-zA-Z]+[[:space:]]+)*$2" 2>/dev/null \
+            | sed -E "s/^($1)[[:space:]]+(-[a-zA-Z]+[[:space:]]+)*//" || true
+    fi
+}
+
+is_system_dir() {
+    local path="$1"
+    [ "$path" != "/" ] && path="${path%/}"
+    if [[ "$path" == "~"* ]]; then
+        path="${HOME}${path#\~}"
+    fi
+    case "$path" in
+        /|/home|/etc|/usr|/var|/opt|/root|/boot|/srv|/sys|/proc)
+            return 0 ;;
+    esac
+    if echo "$path" | grep -qE '^/home/[^/]+$'; then
+        return 0
+    fi
+    if echo "$path" | grep -qE '^/(etc|usr|var|opt|root|boot|srv|sys|proc)/'; then
+        return 0
+    fi
+    if echo "$path" | grep -qE "^${HOME}/\.(ssh|config|local|gnupg|cache)(/[^/]*)?$"; then
+        return 0
+    fi
+    return 1
+}
+
+# returns 2 if the command text hits a system dir; prints block reason on stderr
+sysdir_check() {
+    local COMMAND="$1"
+
+    # rm / unlink on system directories
+    if echo "$COMMAND" | grep -qE '(^|[;&|])[[:space:]]*(sudo[[:space:]]+)?(rm|unlink)[[:space:]]'; then
+        local TARGETS
+        TARGETS=$(echo "$COMMAND" | extract_match 'rm|unlink' '[^;|&]+')
+        for target in $TARGETS; do
+            if is_system_dir "$target"; then
+                echo "BLOCKED: Destructive operation on system directory: $target" >&2
+                echo "Command: $COMMAND" >&2
+                echo "System directories must not be deleted. Use specific file paths instead." >&2
+                return 2
+            fi
+        done
+    fi
+
+    # mv of system directories
+    if echo "$COMMAND" | grep -qE '(^|[;&|])[[:space:]]*(sudo[[:space:]]+)?mv[[:space:]]'; then
+        local MV_SOURCE
+        MV_SOURCE=$(echo "$COMMAND" | extract_match 'mv' '[^[:space:]]+')
+        if is_system_dir "$MV_SOURCE"; then
+            echo "BLOCKED: Moving system directory: $MV_SOURCE" >&2
+            echo "Command: $COMMAND" >&2
+            return 2
+        fi
+    fi
+
+    # chmod -R / chown -R on system directories
+    if echo "$COMMAND" | grep -qE '(^|[;&|])[[:space:]]*(sudo[[:space:]]+)?(chmod|chown)[[:space:]]+.*-R'; then
+        local TARGETS
+        TARGETS=$(echo "$COMMAND" | grep -oE '(chmod|chown)[[:space:]]+[^;|&]+' 2>/dev/null | awk '{print $NF}' || true)
+        for target in $TARGETS; do
+            if is_system_dir "$target"; then
+                echo "BLOCKED: Recursive permission change on system directory: $target" >&2
+                echo "Command: $COMMAND" >&2
+                return 2
+            fi
+        done
+    fi
+
+    return 0
+}
+
+
+# prints the matched cloud CLI name when a statement executes one; otherwise no output.
+cloud_cmd_match() {
+    local stmt="$1" names="$2" word base next
+    local steps=0
+
+    while [ "$steps" -lt 24 ]; do
+        steps=$((steps + 1))
+        [[ "$stmt" =~ ^[[:space:]]*([^[:space:]]+) ]] || return 1
+        word="${BASH_REMATCH[1]}"
+        stmt="${stmt:${#BASH_REMATCH[0]}}"
+
+        # strip one layer of quotes; paths are reduced to their basename
+        word="${word%\"}"
+        word="${word#\"}"
+        word="${word%\'}"
+        word="${word#\'}"
+        base="${word##*/}"
+
+        case "$base" in
+            -*|*=*|if|then|do|while|until|elif|else|!|eval|exec|nohup|time|sudo|env|nice|xargs|npx|bunx|uvx|pnpm|yarn|dlx)
+                continue
+                ;;
+            command)
+                # command -v/-V only checks where a command lives; it does not run it.
+                if [[ "$stmt" =~ ^[[:space:]]*-[vV]([[:space:]]|$) ]]; then
+                    return 1
+                fi
+                continue
+                ;;
+            timeout)
+                # Skip timeout options and its duration before resuming the scan.
+                while [[ "$stmt" =~ ^[[:space:]]*([^[:space:]]+) ]]; do
+                    next="${BASH_REMATCH[1]}"
+                    stmt="${stmt:${#BASH_REMATCH[0]}}"
+                    case "$next" in
+                        -*) continue ;;
+                        *) break ;;
+                    esac
+                done
+                continue
+                ;;
+        esac
+
+        if [[ "$base" =~ ^(${names})$ ]]; then
+            printf '%s' "$base"
+            return 0
+        fi
+        return 1
+    done
+
+    return 1
+}
+
+# prints the command string passed to a shell -c, when present.
+cloud_shell_c_payload() {
+    local stmt="$1" word base payload=""
+    local in_shell=0 capture=0 steps=0
+
+    while [ "$steps" -lt 32 ]; do
+        steps=$((steps + 1))
+        [[ "$stmt" =~ ^[[:space:]]*([^[:space:]]+) ]] || break
+        word="${BASH_REMATCH[1]}"
+        stmt="${stmt:${#BASH_REMATCH[0]}}"
+
+        word="${word%\"}"
+        word="${word#\"}"
+        word="${word%\'}"
+        word="${word#\'}"
+        base="${word##*/}"
+
+        if [ "$capture" = 1 ]; then
+            payload="${payload}${word} "
+            continue
+        fi
+
+        if [ "$in_shell" = 1 ]; then
+            case "$word" in
+                -c|-*c) capture=1 ;;
+            esac
+            continue
+        fi
+
+        case "$base" in
+            sh|bash|zsh|dash|fish|nu)
+                in_shell=1
+                ;;
+            -*|*=*|command|eval|exec|nohup|time|sudo|env|nice|xargs)
+                ;;
+            *)
+                return 1
+                ;;
+        esac
+    done
+
+    [ "$capture" = 1 ] || return 1
+    printf '%s' "$payload"
+}
+
+# prints the matched cloud CLI name hidden in a shell -c payload.
+cloud_shell_c_match() {
+    local stmt="$1" names="$2" payload sub match
+    payload=$(cloud_shell_c_payload "$stmt") || return 1
+    [ -z "$payload" ] && return 1
+    payload=$(printf '%s' "$payload" | tr -d "\"'")
+
+    while IFS= read -r sub; do
+        [ -z "$sub" ] && continue
+        if match=$(cloud_cmd_match "$sub" "$names"); then
+            printf '%s' "$match"
+            return 0
+        fi
+        if match=$(cloud_shell_c_match "$sub" "$names"); then
+            printf '%s' "$match"
+            return 0
+        fi
+    done < <(printf '%s\n' "$payload" | split_stmts)
+
+    return 1
+}
+
+case "$guard" in
+
+rm-guard)
+    CMD=$(get_cmd); [ -z "$CMD" ] && exit 0
+    STMTS=$(printf '%s\n' "$CMD" | split_stmts)
+    HIT=$(printf '%s\n' "$STMTS" | grep -E '^[[:space:]]*(sudo[[:space:]]+)?rm[[:space:]]+([^[:space:]]+[[:space:]]+)*(-[a-zA-Z]*[rR]|--recursive)' | grep -vE '(^|[[:space:]/])(node_modules|dist|build|__pycache__|tmp)(/|[[:space:]]|$)')
+    if [ -n "$HIT" ]; then
+        echo 'BLOCKED: recursive rm on non-safe target. Use specific paths.' >&2
+        exit 2
+    fi
+    ;;
+
+git-guard)
+    CMD=$(get_cmd); [ -z "$CMD" ] && exit 0
+    CHECK=$(printf '%s\n' "$CMD" | join_lines | sed -E 's/--force-with-lease(=[^[:space:]]*)?//g')
+    if printf '%s\n' "$CHECK" | grep -qE 'git[[:space:]]+push[[:space:]]+.*--force|git[[:space:]]+reset[[:space:]]+--hard|git[[:space:]]+clean[[:space:]]+-[a-zA-Z]*[fd]'; then
+        echo 'BLOCKED: destructive git operation. Confirm before proceeding.' >&2
+        exit 2
+    fi
+    ;;
+
+cred-guard)
+    CMD=$(get_cmd); [ -z "$CMD" ] && exit 0
+    CHECK=$(printf '%s\n' "$CMD" | join_lines)
+    if printf '%s\n' "$CHECK" | grep -qiE '(api[._-]?key|secret|password|token).*=.*[A-Za-z0-9]{20}'; then
+        echo 'BLOCKED: potential credential in command. Use environment variables.' >&2
+        exit 2
+    fi
+    ;;
+
+file-guard)
+    FILE=$(printf %s "$INPUT" | jq -r '.tool_input.file_path // empty')
+    [ -z "$FILE" ] && exit 0
+    BASE=$(basename "$FILE")
+    if echo "$BASE" | grep -qE '^\.env\.(example|sample|template)$'; then
+        exit 0
+    fi
+    if echo "$BASE" | grep -qE '^\.env(\..+)?$|\.(pem|key|p12|pfx|credentials|secret)$|^(credentials|secrets?|id_rsa|id_ed25519|\.netrc|\.npmrc)$'; then
+        echo 'BLOCKED: writing to sensitive file. Check if this is intentional.' >&2
+        exit 2
+    fi
+    ;;
+
+mv-rm-guard)
+    COMMAND=$(get_cmd); [ -z "$COMMAND" ] && exit 0
+    if ! echo "$COMMAND" | grep -qE '\bmv\s' || ! echo "$COMMAND" | grep -qE '\brm\s'; then
+        exit 0
+    fi
+    MV_SOURCES=$(echo "$COMMAND" | extract_operand mv)
+    RM_TARGETS=$(echo "$COMMAND" | extract_operand rm)
+    [ -z "$MV_SOURCES" ] && exit 0
+    [ -z "$RM_TARGETS" ] && exit 0
+    for mv_src in $MV_SOURCES; do
+        mv_parent=$(dirname "$mv_src" 2>/dev/null || echo "")
+        [ -z "$mv_parent" ] && continue
+        for rm_target in $RM_TARGETS; do
+            rm_clean="${rm_target%/}"
+            mv_parent_clean="${mv_parent%/}"
+            mv_src_clean="${mv_src%/}"
+            if [ "$rm_clean" = "$mv_parent_clean" ]; then
+                echo "BLOCKED: Move+delete sequence detected — rm target ($rm_target) is parent of mv source ($mv_src)" >&2
+                echo "This pattern destroys sibling files. Move files individually instead." >&2
+                exit 2
+            fi
+            if [ "$rm_clean" = "$mv_src_clean" ]; then
+                if echo "$COMMAND" | grep -qE "rm\s+.*-[rRf]*[rR].*$rm_target|rm\s+.*-[rRf]*[rR]\s+$rm_target"; then
+                    echo "BLOCKED: Move+delete sequence detected — rm -r on the same path as mv source ($mv_src)" >&2
+                    exit 2
+                fi
+            fi
+            if echo "$mv_src_clean" | grep -qE "^${rm_clean}/"; then
+                echo "BLOCKED: Move+delete sequence detected — rm target ($rm_target) is ancestor of mv source ($mv_src)" >&2
+                exit 2
+            fi
+        done
+    done
+    ;;
+
+sysdir-guard)
+    COMMAND=$(get_cmd)
+    if [ -n "$COMMAND" ]; then
+        # Look inside wrappers: $(...) `...` subshells and shell keywords hide
+        # the real operation from the statement checks below.
+        _unwrapped=$(printf '%s' "$COMMAND" | sed -E \
+            -e 's/\$\(/ ; /g' -e 's/`/ ; /g' \
+            -e 's/(^|[[:space:]])\(/\1 ; /g' -e 's/\)([[:space:]]|$)/ ; \1/g' \
+            -e 's/(^|[[:space:]])(then|do|else|elif)([[:space:]])/\1 ; \3/g')
+        if [ "$_unwrapped" != "$COMMAND" ]; then
+            if ! sysdir_check "$_unwrapped"; then
+                echo "BLOCKED: an operation on a system directory is hidden inside a wrapper." >&2
+                echo "Command: $COMMAND" >&2
+                echo "A substitution, a subshell or a shell keyword does not make it safe." >&2
+                exit 2
+            fi
+        fi
+        sysdir_check "$COMMAND" || exit 2
+    fi
+    ;;
+
+danger-guard)
+    CMD=$(get_cmd); [ -z "$CMD" ] && exit 0
+    # force-with-lease exempts force-push rules (upstream uses negative lookahead)
+    CMD_NFL=$(printf '%s' "$CMD" | sed -E 's/--force-with-lease(=[^[:space:]]*)?//g')
+    MAXLVL=$(lvl_max)
+
+    # critical — catastrophic, unrecoverable
+    hit 1 rm-home          'rm targeting home directory'         "\\brm[[:space:]]+(-[^[:space:]]+[[:space:]]+)*[\"']?~/?[\"']?([[:space:]]|$|[;&|])" "$CMD"
+    hit 1 rm-home-var      'rm targeting $HOME'                  "\\brm[[:space:]]+(-[^[:space:]]+[[:space:]]+)*[\"']?\\\$HOME[\"']?([[:space:]]|$|[;&|])" "$CMD"
+    hit 1 rm-home-trailing 'rm with trailing ~/ or $HOME'        "\\brm[[:space:]]+.+[[:space:]]+[\"']?(~/?|\\\$HOME)[\"']?([[:space:]]*$|[;&|])" "$CMD"
+    hit 1 rm-root          'rm targeting root filesystem'        "\\brm[[:space:]]+(-[^[:space:]]+[[:space:]]+)*/(\\*|[[:space:]]|$|[;&|])" "$CMD"
+    hit 1 rm-system        'rm targeting system directory'       "\\brm[[:space:]]+(-[^[:space:]]+[[:space:]]+)*/(etc|usr|var|bin|sbin|lib|boot|dev|proc|sys)(/|[[:space:]]|$)" "$CMD"
+    hit 1 rm-cwd           'rm deleting current directory contents' "\\brm[[:space:]]+(-[^[:space:]]+[[:space:]]+)*(\\./?|\\*|\\./\\*)([[:space:]]|$|[;&|])" "$CMD"
+    hit 1 dd-disk          'dd writing to disk device'           "\\bdd\\b.+of=/dev/(sd[a-z]|nvme|hd[a-z]|vd[a-z]|xvd[a-z])" "$CMD"
+    hit 1 mkfs             'mkfs formatting disk'                "\\bmkfs(\\.[a-zA-Z0-9_]+)?[[:space:]]+/dev/(sd[a-z]|nvme|hd[a-z]|vd[a-z])" "$CMD"
+    hit 1 fork-bomb        'fork bomb detected'                  ":\\(\\)[[:space:]]*\\{.*:[[:space:]]*[|][[:space:]]*:.*&" "$CMD"
+
+    # high — significant risk, data loss, security
+    hit 2 curl-pipe-sh   'piping URL to shell (RCE risk)'        "\\b(curl|wget)\\b.+[|][[:space:]]*(ba)?sh\\b" "$CMD"
+    hit 2 git-force-main 'force push to main/master'             "\\bgit[[:space:]]+push\\b.+(--force|-f)\\b.+\\b(main|master)\\b" "$CMD_NFL"
+    hit 2 git-reset-hard 'git reset --hard loses uncommitted work' "\\bgit[[:space:]]+reset[[:space:]]+--hard" "$CMD"
+    hit 2 git-clean-f    'git clean -f deletes untracked files'  "\\bgit[[:space:]]+clean[[:space:]]+(-[a-zA-Z]*f|-f)" "$CMD"
+    hit 2 chmod-777      'chmod 777 is a security risk'          "\\bchmod\\b.+\\b777\\b" "$CMD"
+    hit 2 docker-vol-rm  'docker volume deletion loses data'     "\\bdocker[[:space:]]+volume[[:space:]]+(rm|prune)" "$CMD"
+
+    # strict — cautionary, context-dependent
+    hit 3 git-force-any    'force push (use --force-with-lease)' "\\bgit[[:space:]]+push\\b.+(--force|-f)\\b" "$CMD_NFL"
+    hit 3 git-checkout-dot 'git checkout . discards changes'     "\\bgit[[:space:]]+checkout[[:space:]]+\\." "$CMD"
+    hit 3 sudo-rm          'sudo rm has elevated privileges'     "\\bsudo[[:space:]]+rm\\b" "$CMD"
+    hit 3 docker-prune     'docker prune removes images'         "\\bdocker[[:space:]]+(system|image)[[:space:]]+prune" "$CMD"
+    hit 3 crontab-r        'removes all cron jobs'               "\\bcrontab[[:space:]]+-r" "$CMD"
+    ;;
+
+cloud-guard)
+    CMD=$(get_cmd); [ -z "$CMD" ] && exit 0
+
+    # Expose simple wrappers and substitutions before splitting compound commands.
+    CHECK=$(printf '%s\n' "$CMD" | join_lines | sed -E \
+        -e 's/\$\(/ ; /g' -e 's/`/ ; /g' -e 's/[<>]\(/ ; /g' \
+        -e 's/(^|[[:space:]])\(/\1 ; /g' -e 's/\)([[:space:]]|$)/ ; \1/g' \
+        -e 's/(^|[[:space:]])(then|do|else|elif)([[:space:]])/\1 ; \3/g')
+    STMTS=$(printf '%s\n' "$CHECK" | split_stmts)
+
+    # Broad cloud-use ban: providers, hosted platforms, IaC, Kubernetes, and cloud data CLIs.
+    CLOUD_PROVIDERS='aws|awscli|aws-vault|gcloud|gsutil|bq|az|azure|azcopy|oci|ibmcloud|aliyun|tccli|cloud|ovhcloud|ovhai|openstack|scw|exo|hcloud|doctl|linode-cli|vultr|vultr-cli|ionosctl|upctl'
+    CLOUD_PLATFORMS='flyctl|fly|heroku|netlify|vercel|railway|render|supabase|firebase|wrangler|cloudflared|deployctl|sst|qovery|caprover'
+    CLOUD_IAC='terraform|tofu|opentofu|terragrunt|pulumi|serverless|sls|sam|amplify|cdk|aws-cdk|cdktf|packer|crossplane|spacectl|env0'
+    CLOUD_K8S='kubectl|helm|helmfile|kustomize|oc|openshift-install|odo|rosa|argocd|argo|flux|eksctl|kops|kubectx|kubens|k9s|kubeadm|kubelet|kind|minikube|k3s|k3d|k0s|skaffold|tilt|istioctl|linkerd|tkn|stern|telepresence|devspace|kn|krew|vcluster|cilium|calicoctl'
+    CLOUD_DATA='s3cmd|s5cmd|neonctl|planetscale|turso|upstash'
+    CLOUD_NAMES="${CLOUD_PROVIDERS}|${CLOUD_PLATFORMS}|${CLOUD_IAC}|${CLOUD_K8S}|${CLOUD_DATA}"
+    if [ -n "${HOOK_CLOUD_EXTRA:-}" ]; then
+        CLOUD_NAMES="${CLOUD_NAMES}|${HOOK_CLOUD_EXTRA}"
+    fi
+
+    while IFS= read -r stmt; do
+        [ -z "$stmt" ] && continue
+        if MATCH=$(cloud_cmd_match "$stmt" "$CLOUD_NAMES"); then
+            log_block cloud-cli 1 "$stmt"
+            echo "BLOCKED [cloud-cli] cloud infrastructure commands are disabled in this environment: $MATCH" >&2
+            exit 2
+        fi
+        if MATCH=$(cloud_shell_c_match "$stmt" "$CLOUD_NAMES"); then
+            log_block cloud-shell-c 1 "$stmt"
+            echo "BLOCKED [cloud-shell-c] cloud infrastructure commands inside shell -c are disabled in this environment: $MATCH" >&2
+            exit 2
+        fi
+        if grep -qEi '^[[:space:]]*(sudo[[:space:]]+)?(docker|podman)[[:space:]]+.*\b(run|create)\b.*(amazon/aws-cli|google/cloud-sdk|mcr\.microsoft\.com/azure-cli|hashicorp/terraform|bitnami/kubectl|alpine/helm)(:|/|[[:space:]]|$)' <<< "$stmt"; then
+            log_block cloud-container 1 "$stmt"
+            echo 'BLOCKED [cloud-container] cloud CLI container images are disabled in this environment.' >&2
+            exit 2
+        fi
+    done <<< "$STMTS"
+    ;;
+
+git-safety)
+    CMD=$(get_cmd); [ -z "$CMD" ] && exit 0
+    CMD_NFL=$(printf '%s' "$CMD" | sed -E 's/--force-with-lease(=[^[:space:]]*)?//g')
+    MAXLVL=$(lvl_max)
+
+    # protected branches: space-separated, override via HOOK_PROTECTED_BRANCHES
+    PROT_ALT=$(printf '%s' "${HOOK_PROTECTED_BRANCHES:-main master}" | tr ' ' '|')
+
+    # strict — force push (any branch); normally covered by danger-guard at high
+    hit 3 force-push 'Force-pushing is not allowed' "\\bgit[[:space:]]+push\\b.*(--force|-f)\\b" "$CMD_NFL"
+
+    # high — pushes to a protected branch by name
+    hit 2 push-protected 'Pushing to a protected branch is not allowed' "\\bgit[[:space:]]+push\\b.*\\b(${PROT_ALT})\\b" "$CMD"
+
+    # high — deleting a protected branch locally
+    hit 2 branch-delete-protected 'Deleting a protected branch is not allowed' "\\bgit[[:space:]]+branch\\b.*(-[dD]|--delete)[[:space:]]+(${PROT_ALT})\\b" "$CMD"
+
+    # high — direct changes while ON a protected branch
+    for spec in "commit-on-protected|Committing directly on %s is not allowed|\\bgit[[:space:]]+commit\\b" \
+                "merge-on-protected|Merging into %s is not allowed|\\bgit[[:space:]]+merge\\b" \
+                "rebase-on-protected|Rebasing %s is not allowed|\\bgit[[:space:]]+rebase\\b" \
+                "reset-on-protected|Resetting %s is not allowed|\\bgit[[:space:]]+reset\\b" \
+                "push-on-protected|Pushing from %s is not allowed|\\bgit[[:space:]]+push\\b"; do
+        [ "$MAXLVL" -lt 2 ] && break
+        IFS='|' read -r pid reason rx <<< "$spec"
+        printf '%s' "$CMD" | grep -qE "$rx" || continue
+        branch=$(git branch --show-current 2>/dev/null)
+        [ -z "$branch" ] && continue
+        printf '%s' " ${HOOK_PROTECTED_BRANCHES:-main master} " | grep -q " ${branch} " || continue
+        log_block "$pid" 2 "$CMD"
+        printf 'BLOCKED [%s] %s\n' "$pid" "$(printf "$reason" "$branch")" >&2
+        exit 2
+    done
+
+    # high — destructive gh CLI operations
+    hit 2 gh-pr-merge       'Merging PRs via gh CLI is not allowed'      "\\bgh[[:space:]]+pr[[:space:]]+merge\\b" "$CMD"
+    hit 2 gh-pr-close       'Closing PRs via gh CLI is not allowed'      "\\bgh[[:space:]]+pr[[:space:]]+close\\b" "$CMD"
+    hit 2 gh-issue-close    'Closing issues via gh CLI is not allowed'   "\\bgh[[:space:]]+issue[[:space:]]+close\\b" "$CMD"
+    hit 2 gh-release-delete 'Deleting releases via gh CLI is not allowed' "\\bgh[[:space:]]+release[[:space:]]+delete\\b" "$CMD"
+    hit 2 gh-repo-delete    'Deleting repos via gh CLI is not allowed'   "\\bgh[[:space:]]+repo[[:space:]]+delete\\b" "$CMD"
+    ;;
+
+secrets-guard)
+    TOOL=$(printf %s "$INPUT" | jq -r '.tool_name // empty')
+    MAXLVL=$(lvl_max)
+    ALLOW_EXTRA="${HOOK_SECRETS_ALLOW:-}"
+
+    # templates/examples are safe to touch
+    ENV_ALLOW_RE='\.env\.(example|sample|template|schema|defaults)$|env\.example$|example\.env$'
+
+    # --- sensitive file table: level <TAB> id <TAB> reason <TAB> PCRE ---------
+    secrets_file_table() {
+    cat <<'EOF'
+1	env-file	.env file contains secrets	(?:^|\/)\.env(?:\.[^/]*)?$
+1	envrc	.envrc (direnv) contains secrets	(?:^|\/)\.envrc$
+1	ssh-private-key	SSH private key	(?:^|\/)\.ssh\/id_[^/]+$
+1	ssh-private-key-2	SSH private key	(?:^|\/)(id_rsa|id_ed25519|id_ecdsa|id_dsa)$
+1	ssh-authorized	SSH authorized_keys	(?:^|\/)\.ssh\/authorized_keys$
+1	aws-credentials	AWS credentials file	(?:^|\/)\.aws\/credentials$
+1	aws-config	AWS config may contain secrets	(?:^|\/)\.aws\/config$
+1	kube-config	Kubernetes config contains credentials	(?:^|\/)\.kube\/config$
+1	pem-key	PEM key file	\.pem$
+1	key-file	Key file	\.key$
+1	p12-key	PKCS12 key file	\.(p12|pfx)$
+2	credentials-json	Credentials file	(?:^|\/)credentials\.json$
+2	secrets-file	Secrets configuration file	(?:^|\/)(secrets?|credentials?)\.(json|ya?ml|toml)$
+2	service-account	GCP service account key	service[_-]?account.*\.json$
+2	gcloud-creds	GCloud credentials	(?:^|\/)\.config\/gcloud\/.*(credentials|tokens)
+2	azure-creds	Azure credentials	(?:^|\/)\.azure\/(credentials|accessTokens)
+2	docker-config	Docker config may contain registry auth	(?:^|\/)\.docker\/config\.json$
+2	netrc	.netrc contains credentials	(?:^|\/)\.netrc$
+2	git-credentials	.git-credentials stores plaintext tokens	(?:^|\/)\.git-credentials$
+2	npmrc	.npmrc may contain auth tokens	(?:^|\/)\.npmrc$
+2	pypirc	.pypirc contains PyPI credentials	(?:^|\/)\.pypirc$
+2	gem-creds	RubyGems credentials	(?:^|\/)\.gem\/credentials$
+2	vault-token	Vault token file	(?:^|\/)(\.vault-token|vault-token)$
+2	keystore	Java keystore	\.(keystore|jks)$
+2	htpasswd	htpasswd contains hashed passwords	(?:^|\/)\.?htpasswd$
+2	pgpass	PostgreSQL password file	(?:^|\/)\.pgpass$
+2	my-cnf	MySQL config may contain password	(?:^|\/)\.my\.cnf$
+3	database-config	Database config may contain passwords	(?:^|\/)(?:config\/)?database\.(json|ya?ml)$
+3	ssh-known-hosts	SSH known_hosts reveals infrastructure	(?:^|\/)\.ssh\/known_hosts$
+3	gitconfig	.gitconfig may contain credentials	(?:^|\/)\.gitconfig$
+3	curlrc	.curlrc may contain auth	(?:^|\/)\.curlrc$
+EOF
+    }
+
+    # --- command-side table: level <TAB> id <TAB> reason <TAB> PCRE -----------
+    secrets_cmd_table() {
+    cat <<'EOF'
+1	grep-env	Reading .env via text tools exposes secrets	\b(grep|rg|egrep|fgrep|ag|awk|gawk)\b(?:"[^"]*"|'[^']*'|[^|;&])*\.env\b
+1	cat-env	Reading .env file exposes secrets	\b(cat|less|head|tail|more|bat|view)\s+[^|;]*\.env\b
+1	cat-ssh-key	Reading private key	\b(cat|less|head|tail|more|bat)\s+[^|;]*(id_rsa|id_ed25519|id_ecdsa|id_dsa|\.pem|\.key)\b
+1	cat-aws-creds	Reading AWS credentials	\b(cat|less|head|tail|more)\s+[^|;]*\.aws\/credentials
+2	env-dump	Environment dump may expose secrets	\bprintenv\b|(?:^|[;&|(]\s*)(?:env|set|export|declare\s+-x)\s*(?:$|[;&|)])
+2	echo-secret-var	Echoing secret variable	\becho\b[^;|&]*\$\{?[A-Za-z_]*(?:SECRET|KEY|TOKEN|PASSWORD|PASSW|CREDENTIAL|API_KEY|AUTH|PRIVATE)[A-Za-z_]*\}?
+2	printf-secret-var	Printing secret variable	\bprintf\b[^;|&]*\$\{?[A-Za-z_]*(?:SECRET|KEY|TOKEN|PASSWORD|CREDENTIAL|API_KEY|AUTH|PRIVATE)[A-Za-z_]*\}?
+2	cat-secrets-file	Reading secrets file	\b(cat|less|head|tail|more)\s+[^|;]*(credentials?|secrets?)\.(json|ya?ml|toml)
+2	cat-netrc	Reading .netrc credentials	\b(cat|less|head|tail|more)\s+[^|;]*\.netrc
+2	source-env	Sourcing .env loads secrets	\bsource\s+[^|;]*\.env\b|(?:^|[;&|]\s*)\.\s+[^|;]*\.env\b|^\.\s+[^|;]*\.env\b
+2	export-cat-env	Exporting secrets from .env	export\s+.*\$\(cat\s+[^)]*\.env
+2	curl-upload-env	Uploading secrets via curl	\bcurl\b[^;|&]*(-d\s*@|-F\s*[^=]+=@|--data[^=]*=@|--data[-a-z]*\s+@|(?<![\w-])-T(?![A-Za-z0-9-])\s*|--upload-file[=\s]+)[^;|&]*(\.env|credentials|secrets|id_rsa|\.pem|\.key)
+2	curl-post-secrets	POSTing secrets via curl	\bcurl\b[^;|&]*-X\s*POST[^;|&]*[^;|&]*(\.env|credentials|secrets)
+2	wget-post-secrets	POSTing secrets via wget	\bwget\b[^;|&]*--post-file[^;|&]*(\.env|credentials|secrets)
+2	scp-secrets	Copying secrets via scp	\bscp\b[^;|&]*(\.env|credentials|secrets|id_rsa|\.pem|\.key)[^;|&]+:
+2	rsync-secrets	Syncing secrets via rsync	\brsync\b[^;|&]*(\.env|credentials|secrets|id_rsa)[^;|&]+:
+2	nc-secrets	Exfiltrating secrets via netcat	\bnc\b[^;|&]*<[^;|&]*(\.env|credentials|secrets|id_rsa)
+2	cp-env	Copying .env file	\bcp\b[^;|&]*\.env\b
+2	cp-ssh-key	Copying private key	\bcp\b[^;|&]*(id_rsa|id_ed25519|\.pem|\.key)\b
+2	mv-env	Moving .env file	\bmv\b[^;|&]*\.env\b
+2	rm-ssh-key	Deleting SSH key	\brm\b[^;|&]*(id_rsa|id_ed25519|id_ecdsa|authorized_keys)
+2	rm-env	Deleting .env file	\brm\b.*\.env\b
+2	rm-aws-creds	Deleting AWS credentials	\brm\b[^;|&]*\.aws\/credentials
+2	truncate-secrets	Truncating secrets file	\btruncate\b.*\.(env|pem|key)\b|(?:^|[;&|]\s*)>\s*\.env\b
+2	proc-environ	Reading process environment	\/proc\/[^/]*\/environ
+2	xargs-cat-env	Reading .env via xargs	xargs.*cat|\.env.*xargs
+2	find-exec-cat-env	Finding and reading .env files	find\b.*\.env.*-exec|find\b.*-exec.*(cat|less)
+3	grep-password	Grep for secrets may expose them	\bgrep\b[^|;]*(-r|--recursive)[^|;]*(password|secret|api.?key|token|credential)
+3	base64-secrets	Base64 encoding secrets	\bbase64\b[^|;]*(\.env|credentials|secrets|id_rsa|\.pem)
+EOF
+    }
+
+    case "$TOOL" in
+    exec|write_to_process)
+        CMD=$(get_cmd); [ -z "$CMD" ] && exit 0
+        # upstream collapses line continuations into spaces
+        CMD=$(printf '%s' "$CMD" | join_lines)
+
+        # allowlisted template filenames clear the whole command (upstream behavior)
+        if printf '%s' "$CMD" | grep -qiE "$ENV_ALLOW_RE"; then exit 0; fi
+        if [ -n "$ALLOW_EXTRA" ] && printf '%s' "$CMD" | grep -qE "$ALLOW_EXTRA"; then exit 0; fi
+
+        if [ "$HAS_PCRE" != 1 ]; then
+            W="${TMPDIR:-/tmp}/safety-hooks-no-pcre-$PPID"
+            [ -f "$W" ] || { echo "WARNING [secrets-guard]: grep -P unavailable - command-side secret scanning is OFF (file checks still run)." >&2; : > "$W"; }
+            exit 0
+        fi
+
+        # --- delegation-sink machinery (PCRE) --------------------------------
+        SINK_CLI="(?:gemini(?:-cli)?|codex|llm|sgpt|aichat|openai|mods|fabric)"
+        SINK_PREFIX="(?:^|[|;&(\`\"'!\\n]|\\b(?:do|then|else)\\b)\\s*(?:(?:sudo|npx|uvx|bunx|pnpm\\s+dlx|command|time|exec|nice|nohup|env|timeout|xargs)\\b[^;|&\\n]*?\\s+|[A-Za-z_][A-Za-z0-9_]*=\\S*\\s+)*(?:[^\\s\"';|&]*\\/)?"
+        SINK_END="(?=[\\s<]|\$)"
+        SINK_CMD="${SINK_PREFIX}${SINK_CLI}${SINK_END}"
+        SEG_QA="(?:[^;|&\\n\"']|\"[^\"\\n]*\"|'[^'\\n]*')*?"
+        CONTENT_CMD="\\b(?:cat|tac|head|tail|bat|more|less|sops|gpg|age|base64|xxd|od|rev|sed|awk|grep|jq|yq|strings|openssl\\s+enc|python3?|node|ruby|perl)\\b"
+        SINK_HOST="(?:generativelanguage\\.googleapis\\.com|aiplatform\\.googleapis\\.com|api\\.openai\\.com|[\\w.-]+\\.openai\\.azure\\.com|api\\.anthropic\\.com|openrouter\\.ai|api\\.mistral\\.ai|api\\.groq\\.com|api\\.together\\.xyz|api\\.deepseek\\.com|api\\.x\\.ai|api\\.cohere\\.com|api\\.perplexity\\.ai|api\\.fireworks\\.ai|api\\.cerebras\\.ai|router\\.huggingface\\.co|bedrock-runtime(?:-fips)?\\.[\\w-]+\\.amazonaws\\.com|integrate\\.api\\.nvidia\\.com|api\\.deepinfra\\.com)"
+        HTTP_CMD="(?<![\\w:/.-])(?:curl|curlie|wget|https?|xh)(?=\\s)"
+        HTTPIE_CMD="(?<![\\w:/.-])(?:https?|xh)(?=\\s)"
+
+        FILE_DIR="[\"']?(?:[^\\s\"';|&<>()]*\\/)?"
+        FILE_ANY="[\"']?[^\\s\"';|&<>()]*?"
+        ENV_FILE_NAME="\\.env(?!\\.(?:example|sample|template|schema|defaults)\\b)(?:\\.[^/\\s\"']*)?(?![\\w.])"
+        SECRET_WORD="(?:SECRETS?|KEY|TOKEN|PASSWORD|PASSWD|PASSW|PASSPHRASE|PASS|CREDENTIALS?|API_KEY|APIKEY|PAT)"
+        SECRET_TAIL="(?:_(?:ID|FILE|PATH|VALUE|VAL|STR|STRING|B64|BASE64|JSON|PEM|DATA|CONTENT|TEXT|RAW|HEX|PROD|PRODUCTION|DEV|STAGING|TEST|OLD|NEW|[0-9]+))*"
+        SECRET_VAR="\\\$\\{?!?(?:(?:[A-Z0-9]+_)*${SECRET_WORD}${SECRET_TAIL}|(?:[A-Z0-9]+_)*(?:AUTH|PRIVATE))\\}?(?![A-Za-z0-9_])"
+        REDIRECT_IN="(?<!<)<(?![<(])\\s*(?!\\/dev\\/)"
+        UPLOAD_FLAG="(?:(?<![\\w-])-T(?![A-Za-z0-9-])\\s*|--(?:upload|post|body)-file[=\\s]+)"
+        SUBST_FILE="(?:\\\$\\(\\s*(?:cat|head|tail|<)\\s+|\`\\s*(?:cat|head|tail)\\s+)[\"']?[^\\s\"';|&<>()-]"
+        BODY_FLAG="(?:-d|--data(?:-binary|-raw|-urlencode|-ascii)?|--json|-F|--form(?:-string)?)"
+        BODY_TOKEN="(?:\"[^\"\$]*|'[^']*'|[^\\s\"'\$])*\"?"
+        FLAG_ARG="[\\s=]+[\"']?[^\\s\"'-]"
+        FILE_TOKEN="[\"']?[^\\s\"';|&<>()-]"
+        AT_PATH="(?<![\\w.])@(?=[\\w.~\\/])"
+        HTTPIE_FILE_ITEM="\\s[\\w-]+:?=?@"
+        HTTPIE_FIELD="\\s[\\w-]+:?="
+        READER_CMD="(?:\\b(?:cat|head|tail|bat|tac|more|less)\\b(?:\\s+-\\S+)*\\s+[^\\s|;&<>-]|\\bgit\\s+(?:diff|show)\\b)"
+
+        # file names for cmd patterns come from the file table (non-strict rows)
+        SECRET_GLOB="(?:\\.[A-Za-z]{0,3}[*?]|\\.(?:ssh|aws|kube|gnupg|azure|docker|config\\/gcloud)\\/[^\\s\"']*[*?])"
+        ANCHORED=""; FLOATING=""
+        while IFS=$'\t' read -r lvl fid frsn frx; do
+            [ "$lvl" -ge 3 ] && continue
+            if [ "$fid" = env-file ]; then
+                ns="$ENV_FILE_NAME"
+            else
+                # strip (?:^|/) anchor and trailing $, make groups non-capturing,
+                # tighten [^/] and .* to stop at whitespace/quotes (upstream fileNameSource)
+                ns="${frx#'(?:^|\/)'}"
+                ns="${ns%'$'}"
+                ns=$(printf '%s' "$ns" | sed -e 's/(?/\x01/g' -e 's/(/(?:/g' -e 's/\x01/(?/g' \
+                     -e "s/\\[\\^\\/\\]/[^\\/\\\\s\"']/g" -e "s/\\.\\*/[^\\\\s\"']*/g")
+            fi
+            case "$frx" in
+                "(?:^|\\/)"*) ANCHORED="${ANCHORED:+${ANCHORED}|}${ns}" ;;
+                *)            FLOATING="${FLOATING:+${FLOATING}|}${ns}" ;;
+            esac
+        done < <(secrets_file_table)
+
+        SECRET_NAME="(?:${FILE_DIR}(?:${ANCHORED}|${SECRET_GLOB})|${FILE_ANY}(?:${FLOATING}))(?![A-Za-z0-9])"
+        SECRET_FILE="(?:^|[\\s\"'=<@(])\\s*${SECRET_NAME}"
+        FILE_BODY="(?:@|${REDIRECT_IN}|\\\$\\(\\s*(?:cat|head|tail|<)\\s+|\`\\s*(?:cat|head|tail)\\s+|${UPLOAD_FLAG})"
+        API_BODY="(?:${BODY_FLAG}\\s*=?\\s*[\"']?(?:[\\w-]+=?)?(?:@|\\\$\\(\\s*(?:cat|head|tail|<)\\s+|\`\\s*cat\\s+)|${REDIRECT_IN}|${UPLOAD_FLAG})"
+
+        SINK_FILE_FLAG=""
+        for pair in \
+            "llm|-a|--attachment|-f|--fragment|--sf|--system-fragment" \
+            "aichat|-f|--file" \
+            "codex|-i|--image" \
+            "fabric|-a|--attachment" \
+            "openai|--file"; do
+            cli="${pair%%|*}"; flags="${pair#*|}"
+            part="${SINK_PREFIX}${cli}${SINK_END}${SEG_QA}\\s(?:${flags})${FLAG_ARG}"
+            SINK_FILE_FLAG="${SINK_FILE_FLAG:+${SINK_FILE_FLAG}|}${part}"
+        done
+        extra="${SINK_PREFIX}(?:gemini(?:-cli)?|openai)${SINK_END}[^;|&\\n]*${AT_PATH}"
+        SINK_FILE_FLAG="${SINK_FILE_FLAG}|${extra}"
+
+        # --- command patterns -------------------------------------------------
+        while IFS=$'\t' read -r lvl cid crsn crx; do
+            phit "$lvl" "$cid" "$crsn" "$crx" "$CMD"
+        done < <(secrets_cmd_table)
+
+        phit 2 model-cli-secret-file 'Feeding a secrets file to an external model CLI' \
+            "${SINK_CMD}${SEG_QA}[\\s<@=(]\\s*${SECRET_NAME}|${SINK_CMD}[^;|&\\n]*(?:\\\$\\(|\`)[^\`\\n]*?[\\s\"'=<@(]\\s*${SECRET_NAME}|${CONTENT_CMD}[^;|&\\n]*${SECRET_FILE}[^;&\\n]*${SINK_CMD}" "$CMD"
+        phit 2 model-cli-secret-var 'Passing a secret variable to an external model CLI' \
+            "${SINK_CMD}[^;|&\\n]*${SECRET_VAR}" "$CMD"
+        phit 2 model-api-secret-body 'Sending secrets to a model API endpoint' \
+            "${HTTP_CMD}(?=[^;|&\\n]*${SINK_HOST})${SEG_QA}(?:${API_BODY}${SECRET_NAME}|${BODY_FLAG}\\s*=?\\s*${BODY_TOKEN}${SECRET_VAR})|${HTTPIE_CMD}(?=[^;|&\\n]*${SINK_HOST})${SEG_QA}(?:${HTTPIE_FILE_ITEM}${SECRET_NAME}|${HTTPIE_FIELD}${BODY_TOKEN}${SECRET_VAR})" "$CMD"
+        phit 3 model-cli-file-input 'Piping file contents to an external model CLI' \
+            "${READER_CMD}[^;&\\n]*${SINK_CMD}|${SINK_CMD}${SEG_QA}${REDIRECT_IN}${FILE_TOKEN}|${SINK_CMD}[^;|&\\n]*${SUBST_FILE}|${SINK_FILE_FLAG}" "$CMD"
+        phit 3 model-api-file-body 'Sending file contents to a model API endpoint' \
+            "${HTTP_CMD}(?=[^;|&\\n]*${SINK_HOST})${SEG_QA}${API_BODY}${FILE_TOKEN}|${HTTPIE_CMD}(?=[^;|&\\n]*${SINK_HOST})${SEG_QA}${HTTPIE_FILE_ITEM}[\\w.~\\/]|${READER_CMD}[^;&\\n]*${HTTP_CMD}(?=[^;|&\\n]*${SINK_HOST})" "$CMD"
+        ;;
+
+    *)
+        # file-path tools: read/write/edit/apply_patch/notebook_*/grep/glob
+        FILE=$(printf %s "$INPUT" | jq -r '.tool_input.file_path // .tool_input.path // .tool_input.glob // .tool_input.include // empty')
+        [ -z "$FILE" ] && exit 0
+        if printf '%s' "$FILE" | grep -qiE "$ENV_ALLOW_RE"; then exit 0; fi
+        if [ -n "$ALLOW_EXTRA" ] && printf '%s' "$FILE" | grep -qE "$ALLOW_EXTRA"; then exit 0; fi
+
+        while IFS=$'\t' read -r lvl fid frsn frx; do
+            if [ "$lvl" -le "$MAXLVL" ] && printf '%s' "$FILE" | grep -qPi "$frx"; then
+                log_block "$fid" "$lvl" "$FILE"
+                echo "BLOCKED [$fid] $frsn" >&2
+                exit 2
+            fi
+        done < <(secrets_file_table)
+        ;;
+    esac
+    ;;
+
+*)
+    echo "WARNING [safety-hooks]: unknown guard '$guard'" >&2
+    ;;
+
+esac
+
+exit 0
