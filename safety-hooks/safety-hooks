@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# safety-hooks — PreToolUse safety guards for Devin CLI.
+# safety-hooks — PreToolUse safety guards for Devin CLI and Claude Code.
 # Ported from https://github.com/yurukusa/cc-safe-setup
 #
 # Usage: safety-hooks <guard>     JSON event payload on stdin
@@ -18,7 +18,7 @@
 #                 (ported from karanb192 protect-secrets)
 #   git-safety    protected-branch guards + destructive gh ops
 #                 (ported from karanb192 git-safety)
-#   cloud-guard   cloud/provider/platform/Kubernetes infrastructure CLIs
+#   cloud-guard   block cloud/provider/platform/Kubernetes infrastructure CLIs
 #
 # Config (env vars, set as prefix in the hook command):
 #   HOOK_SAFETY_LEVEL=critical|high|strict   tier threshold (default: high)
@@ -30,12 +30,53 @@
 
 set -uo pipefail
 
+print_help() {
+    cat <<'EOF'
+safety-hooks — PreToolUse safety guards for Devin CLI and Claude Code.
+
+Usage:
+  safety-hooks <guard>     JSON event payload on stdin
+  safety-hooks --help      show this help
+
+Exit codes:
+  0  allow
+  2  block
+
+Guards:
+  rm-guard       recursive rm on non-safe targets
+  git-guard      destructive git operations
+  cred-guard     potential credentials in commands
+  file-guard     writes to sensitive files
+  mv-rm-guard    destructive move+delete sequences
+  sysdir-guard   destructive operations on system directories
+  danger-guard   tiered dangerous-command blocker
+  secrets-guard  protect secrets from reads, writes and exfiltration
+  git-safety     protected-branch and destructive gh guards
+  cloud-guard    block cloud/provider/platform/Kubernetes infrastructure CLIs
+
+Config:
+  HOOK_SAFETY_LEVEL=critical|high|strict   tier threshold (default: high)
+  HOOK_PROTECTED_BRANCHES="main master"    protected branches (git-safety)
+  HOOK_SECRETS_ALLOW=<ERE>                 extra allow pattern (secrets-guard)
+  HOOK_CLOUD_EXTRA=<ERE>                   extra cloud command names (cloud-guard)
+
+Blocks log to ~/.config/devin/hooks-logs/YYYY-MM-DD.jsonl
+EOF
+}
+
+guard="${1:-}"
+case "$guard" in
+    ""|help|--help|-h)
+        print_help
+        exit 0
+        ;;
+esac
+
 if ! command -v jq >/dev/null 2>&1; then
   echo "WARNING [devin-safety-hooks]: jq not found - guards cannot inspect tool calls and are NOT protecting you. Install jq." >&2
   exit 0
 fi
 
-guard="${1:-}"
 INPUT=$(cat)
 
 # exec sends .tool_input.command; write_to_process sends .tool_input.text_input
