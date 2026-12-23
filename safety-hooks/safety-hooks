@@ -637,7 +637,8 @@ EOF
     }
 
     case "$TOOL" in
-    exec|write_to_process)
+    # Devin CLI: exec, write_to_process. Claude Code: Bash, Monitor.
+    exec|write_to_process|Bash|Monitor)
         CMD=$(get_cmd); [ -z "$CMD" ] && exit 0
         # upstream collapses line continuations into spaces
         CMD=$(printf '%s' "$CMD" | join_lines)
